@@ -82,10 +82,11 @@
 ;; ============================================================================
 (when (eq system-type 'darwin)
   (use-package exec-path-from-shell
-    :init (exec-path-from-shell-initialize)
-    :config
-    (dolist (var '("PATH" "MANPATH" "LIBRARY_PATH" "CPATH" "PKG_CONFIG_PATH"))
-      (add-to-list 'exec-path-from-shell-variables var))))
+    :init
+    (setq exec-path-from-shell-variables
+          '("PATH" "MANPATH" "LIBRARY_PATH" "CPATH" "PKG_CONFIG_PATH"))
+    (exec-path-from-shell-initialize)))
+
 
 ;; Quiet native-comp warnings (fix toolchain paths separately as needed)
 (setq comp-async-report-warnings-errors nil)
@@ -113,8 +114,9 @@
 
 (use-package nerd-icons :if (display-graphic-p))
 
-(global-display-line-numbers-mode 1)
 (setq display-line-numbers-type 'relative)
+(global-display-line-numbers-mode 1)
+
 (global-hl-line-mode 1)
 (show-paren-mode 1)
 (setq show-paren-delay 0)
@@ -207,8 +209,7 @@
         (javascript "https://github.com/tree-sitter/tree-sitter-javascript")
         (typescript "https://github.com/tree-sitter/tree-sitter-typescript" "typescript" "tsx")))
 
-;; Optional, but matches where Emacs is already looking in your error
-(setq treesit-extra-load-path '("~/.emacs.d/tree-sitter"))
+(setq treesit-extra-load-path (list (expand-file-name "~/.emacs.d/tree-sitter/")))
 
 ;; Let treesit-auto fetch grammars on demand
 (use-package treesit-auto
@@ -220,6 +221,22 @@
 ;; ============================================================================
 ;; LSP (Eglot)
 ;; ============================================================================
+;; Put this near your Eglot config (top-level is fine)
+
+(defun mh/eglot-python-contact (_interactive _project)
+  "Prefer basedpyright, fallback to pyright, else nil."
+  (cond
+   ((executable-find "basedpyright-langserver")
+    '("basedpyright-langserver" "--stdio"))
+   ((executable-find "pyright-langserver")
+    '("pyright-langserver" "--stdio"))
+   (t nil)))
+
+(with-eval-after-load 'eglot
+  ;; Put ours first so it wins over defaults.
+  (add-to-list 'eglot-server-programs
+               `(python-ts-mode . mh/eglot-python-contact)))
+
 (use-package eglot
   :ensure nil
   ;; The :hook approach is cleaner than separate add-hook calls
@@ -234,8 +251,16 @@
   :config
   (setq eglot-autoshutdown t
         eglot-sync-connect nil)
-  (add-to-list 'eglot-server-programs
-               '(python-ts-mode . ("ruff-lsp")))
+  (with-eval-after-load 'eglot
+    (add-to-list 'eglot-server-programs
+               `(python-ts-mode . ,(lambda ()
+                                     (cond
+                                      ((executable-find "basedpyright-langserver")
+                                       '("basedpyright-langserver" "--stdio"))
+                                      ((executable-find "pyright-langserver")
+                                       '("pyright-langserver" "--stdio"))
+                                      (t nil))))))
+
   (add-to-list 'eglot-server-programs
                '((c++-ts-mode c-ts-mode) . ("clangd"
                                             "--background-index"
@@ -252,30 +277,101 @@
 ;; ============================================================================
 
 ;; --- Python (uv preferred; poetry fallback; ruff format on save) ---
+;; --- Python: env-first selection (conda/venv > uv > poetry > python3) ---
+
+(defun mh/project-root ()
+  (when-let ((proj (project-current nil)))
+    (car (project-roots proj))))
+
+(defun mh/project-has-file-p (fname)
+  "Return non-nil if FNAME exists at a project root or any parent dir."
+  (or (when-let ((root (mh/project-root)))
+        (file-exists-p (expand-file-name fname root)))
+      (locate-dominating-file default-directory fname)))
+
+
+(defun mh/python-runner ()
+  "Return (EXE ARGS) for the best Python runner for this buffer/project."
+  (cond
+   ;; If Emacs itself is already in a conda env, use that python explicitly
+   ((getenv "CONDA_PREFIX")
+    (list (expand-file-name "bin/python" (getenv "CONDA_PREFIX")) ""))
+
+   ;; If Emacs itself is already in a venv, use that python explicitly
+   ((getenv "VIRTUAL_ENV")
+    (list (expand-file-name "bin/python" (getenv "VIRTUAL_ENV")) ""))
+
+   ;; Prefer local .venv if present (common for uv/pip)
+   (let ((root (or (locate-dominating-file default-directory ".venv")
+                   (mh/project-root))))
+     (when root
+       (let ((py (expand-file-name ".venv/bin/python" root)))
+         (when (file-executable-p py)
+           (cl-return-from mh/python-runner (list py ""))))))
+
+   ;; Project markers: prefer uv/poetry only when the project is actually using them
+   ((mh/project-has-file-p "uv.lock")
+    (list "uv" "run python"))
+   ((mh/project-has-file-p "poetry.lock")
+    (list "poetry" "run python"))
+
+   (t (list "python3" ""))))
+
+(defun mh/python-shell-setup ()
+  (pcase-let ((`(,exe ,args) (mh/python-runner)))
+    (setq-local python-shell-interpreter exe
+                python-shell-interpreter-args args)))
+
+(defun mh/project-root ()
+  (or (locate-dominating-file default-directory "pyproject.toml")
+      (when-let ((proj (project-current nil)))
+        (car (project-roots proj)))
+      default-directory))
+
+(defun mh/project-venv-exec (exe)
+  (let* ((root (mh/project-root))
+         (cand (expand-file-name (format ".venv/bin/%s" exe) root)))
+    (when (file-executable-p cand) cand)))
+
+(defun mh/find-exec (exe)
+  (or (mh/project-venv-exec exe)
+      (executable-find exe)))
+
+(defun mh/python-format-before-save ()
+  (when (and (eq major-mode 'python-ts-mode)
+             (buffer-file-name))
+    (when-let* ((ruff (mh/find-exec "ruff"))
+                (root (mh/project-root))
+                (fname (buffer-file-name))
+                (orig (current-buffer))
+                (orig-point (point)))
+      (let ((default-directory root))
+        (with-temp-buffer
+          (insert-buffer-substring orig)
+          ;; Delete region input, replace with formatter output in this temp buffer.
+          (let ((exit (call-process-region
+                       (point-min) (point-max)
+                       ruff t t nil
+                       "format" "--stdin-filename" fname)))
+            (when (zerop exit)
+              (let ((formatted (buffer-string)))
+                (with-current-buffer orig
+                  (erase-buffer)
+                  (insert formatted)
+                  (goto-char (min orig-point (point-max))))))))))))
+
 (use-package python
   :ensure nil
   :mode ("\\.py\\'" . python-ts-mode)
-  :hook ((python-ts-mode . mh/python-shell)
-         (before-save . mh/python-format-before-save))
-  :config
-  (setq python-flymake-command '("ruff" "check" "--output-format=text" "--stdin-filename=stdin" "-"))
-  ;; Shell function
-  (defun mh/python-shell ()
-    "Pick a Python REPL runner: uv > poetry > python3."
-    (cond
-     ((executable-find "uv")     (setq python-shell-interpreter "uv"
-                                       python-shell-interpreter-args "run python"))
-     ((executable-find "poetry") (setq python-shell-interpreter "poetry"
-                                       python-shell-interpreter-args "run python"))
-     (t                          (setq python-shell-interpreter "python3"
-                                       python-shell-interpreter-args ""))))
-  ;; Format function (no change needed, just lives inside config)
-  (defun mh/python-format-before-save ()
-    (when (and (buffer-file-name) ; Only run on saved files
-               (eq major-mode 'python-ts-mode)
-               (executable-find "ruff"))
-      (call-process-region (point-min) (point-max) "ruff" t t nil
-                           "format" "--stdin-filename" (buffer-file-name)))))
+  :hook (python-ts-mode . mh/python-shell-setup)
+  :hook (python-ts-mode . (lambda ()
+                            (add-hook 'before-save-hook
+                                      #'mh/python-format-before-save nil t))))
+
+(use-package flymake-ruff
+  :hook (python-ts-mode . (lambda ()
+                            (add-hook 'eglot-managed-mode-hook
+                                      #'flymake-ruff-load nil t))))
 
 ;; --- R (ESS) ---
 (use-package ess
@@ -310,6 +406,25 @@
 (use-package yaml-ts-mode :ensure nil :mode "\\.ya?ml\\'")
 (use-package toml-ts-mode :ensure nil :mode "\\.toml\\'")
 (use-package csv-mode     :mode "\\.csv\\'")
+
+;; --- Markdown ---
+(use-package markdown-mode
+  :mode (("\\.md\\'"       . gfm-mode)       ;; GitHub-flavored for .md
+         ("\\.markdown\\'" . markdown-mode))
+  :init
+  ;; Use pandoc if you have it (you already use ox-pandoc, so this is likely available)
+  (setq markdown-command "pandoc")
+  :hook
+  (markdown-mode . visual-line-mode))
+
+
+;; Table of contents helpers
+(use-package markdown-toc
+  :after markdown-mode)
+
+;; Live-ish browser preview (uses your markdown-command)
+(use-package markdown-preview-mode
+  :after markdown-mode)
 
 ;; ============================================================================
 ;; CLOUD & DEVOPS
@@ -412,10 +527,6 @@
       '(("t" "Todo" entry (file+headline "~/org/tasks.org" "Inbox")
          "* TODO %?\n  %U\n  %a")
 
-        ("n" "New Note (Org Roam)" node (file "")
-         :target (file+head "${slug}.org" "#+title: ${title}\n\n%?")
-         :unnarrowed t)
-
         ("j" "Journal Entry" entry (file+olp+datetree "~/org/journal/journal.org")
          "* %<%I:%M %p> - %?"))))
 
@@ -439,8 +550,13 @@
          ("C-c n g" . org-roam-graph)
          ("C-c n c" . org-roam-capture))
   :config
-  (setq org-roam-directory (file-truename "~/org/roam/"))
+  (setq org-roam-directory (file-truename "~/org/roam/")
+        org-roam-capture-templates
+        '(("n" "note" plain "%?"
+           :target (file+head "${slug}.org" "#+title: ${title}\n\n")
+           :unnarrowed t)))
   (org-roam-db-autosync-mode))
+
 
 (use-package org-journal
   :after org
